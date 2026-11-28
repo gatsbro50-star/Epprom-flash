@@ -13,7 +13,8 @@
 <script>
 const capacityOptions=[128,256,512,1024,2048,4096,8192,16384,32768,65536,131072,262144,524288,1048576,2097152,4194304,8388608,16777216,33554432];
 const chips={i2c:[['24C01',128],['24C02',256],['24C04',512],['24C08',1024],['24C16',2048],['24C32',4096],['24C64',8192],['24C128',16384],['24C256',32768],['24C512',65536],['24C1024',131072]],spi:[['25Q40',524288],['25Q80',1048576],['25Q16',2097152],['25Q32',4194304],['25Q64',8388608],['25Q128',16777216],['25Q256',33554432]],microwire:[['93C46',128],['93C56',256],['93C66',512],['93C76',1024],['93C86',2048]]};
-const $=id=>document.getElementById(id);let usbDevice=null,buf=new Uint8Array(0),cancelled=false,usbInterface=0,spiReady=false,operationRunning=false,addr4Byte=false;
+const $=id=>document.getElementById(id);
+let usbDevice=null,buf=new Uint8Array(0),cancelled=false,usbInterface=0,epOut=2,epIn=2,spiReady=false,operationRunning=false,addr4Byte=false;
 function log(s){let d=document.createElement('div');d.textContent=new Date().toLocaleTimeString()+'  '+s;$('log').prepend(d)}
 function setStatus(msg,type=''){ $('opStatus').textContent=msg;$('opStatus').className='status '+type }
 function progress(p){$('bar').style.width=Math.max(0,Math.min(100,p))+'%'}
@@ -24,13 +25,68 @@ function renderHex(){let parts=[];for(let i=0;i<buf.length;i+=16){parts.push([..
 function parseHex(){let clean=$('hex').value.replace(/[^0-9a-fA-F]/g,'');if(clean.length%2)clean=clean.slice(0,-1);let out=new Uint8Array(clean.length/2);for(let i=0;i<out.length;i++)out[i]=parseInt(clean.substr(i*2,2),16);buf=out;$('bytes').textContent=buf.length.toLocaleString()+' bytes';return buf}
 function download(data,name){let u=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));let a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
-async function usbOut(data){if(!usbDevice?.opened)throw Error('USB belum terhubung');let r=await usbDevice.transferOut(0x02,data);if(r.status!=='ok')throw Error('USB transfer OUT '+r.status)}
-async function usbIn(len){let r=await usbDevice.transferIn(0x82,len);if(r.status!=='ok'||!r.data)throw Error('USB transfer IN '+r.status);return new Uint8Array(r.data.buffer,r.data.byteOffset,r.data.byteLength)}
-// CH341A UIO control stream (D0=CS, D3=CLK, D5=DI, D7=DO).
-async function uio(csHigh){await usbOut(Uint8Array.from([0xAB,0x37,0x20,0x00]));await usbOut(Uint8Array.from([0xAB,csHigh?0x37:0x36,0x20,0x00]))}
-// SPI stream command 0xA8: tx bytes followed by rx dummy 0x00 bytes; response starts at offset tx.length.
-async function spiRaw(tx,rx=0){let packet=[0xA8,...tx,...new Array(rx).fill(0)];await usbOut(Uint8Array.from(packet));if(!rx)return new Uint8Array(0);let data=await usbIn(packet.length);return data.slice(tx.length,tx.length+rx)}
-async function spiInit(){if(!usbDevice?.opened)throw Error('Connect CH341A terlebih dahulu');await usbOut(Uint8Array.from([0xAB,0x37,0x20,0x00]));await usbOut(Uint8Array.from([0xAA]));await uio(true);spiReady=true;log('CH341A SPI mode initialized')}
+
+function resolveEndpoints(dev){
+  let foundOut=null,foundIn=null,foundIf=0;
+  for(const cfg of dev.configurations||[]){
+    for(const iface of cfg.interfaces||[]){
+      const alt=iface.alternates?.[0];
+      if(!alt)continue;
+      let outEp=null,inEp=null;
+      for(const ep of alt.endpoints||[]){
+        if(ep.direction==='out' && outEp===null)outEp=ep.endpointNumber;
+        if(ep.direction==='in' && inEp===null)inEp=ep.endpointNumber;
+      }
+      if(outEp!==null && inEp!==null){
+        foundIf=iface.interfaceNumber;
+        foundOut=outEp;
+        foundIn=inEp;
+        break;
+      }
+    }
+    if(foundOut!==null && foundIn!==null)break;
+  }
+  usbInterface=foundIf;
+  epOut=foundOut ?? 2;
+  epIn=foundIn ?? 2;
+}
+
+async function usbOut(data){
+  if(!usbDevice?.opened)throw Error('USB belum terhubung');
+  let r=await usbDevice.transferOut(epOut,data);
+  if(r.status!=='ok')throw Error('USB transfer OUT '+r.status);
+}
+
+async function usbIn(len){
+  let r=await usbDevice.transferIn(epIn,len);
+  if(r.status!=='ok'||!r.data)throw Error('USB transfer IN '+r.status);
+  return new Uint8Array(r.data.buffer,r.data.byteOffset,r.data.byteLength);
+}
+
+// CH341A UIO & SPI stream helpers
+async function uio(csHigh){
+  await usbOut(Uint8Array.from([0xAB,0x37,0x20,0x00]));
+  await usbOut(Uint8Array.from([0xAB,csHigh?0x37:0x36,0x20,0x00]));
+}
+
+async function spiRaw(tx,rx=0){
+  let packet=[0xA8,...tx,...new Array(rx).fill(0)];
+  await usbOut(Uint8Array.from(packet));
+  if(!rx)return new Uint8Array(0);
+  let data=await usbIn(Math.max(packet.length,rx));
+  if(data.length>=tx.length+rx)return data.slice(tx.length,tx.length+rx);
+  return data.slice(0,rx);
+}
+
+async function spiInit(){
+  if(!usbDevice?.opened)throw Error('Connect CH341A terlebih dahulu');
+  await usbOut(Uint8Array.from([0xAB,0x37,0x20,0x00]));
+  await usbOut(Uint8Array.from([0xAA]));
+  await uio(true);
+  spiReady=true;
+  log('CH341A SPI mode initialized (EP OUT='+epOut+', EP IN='+epIn+')');
+}
+
 async function spiTransaction(tx,rx=0){await uio(false);let r=await spiRaw(tx,rx);await uio(true);return r}
 async function spiReadStatus(){let r=await spiTransaction([0x05,0x00],1);return r[0]}
 async function spiWaitReady(maxLoops=400){for(let i=0;i<maxLoops;i++){if(cancelled)throw Error('Operation cancelled');if((await spiReadStatus()&1)===0)return;await sleep(25)}throw Error('Chip busy timeout')}
@@ -44,8 +100,57 @@ async function spiBlankCheck(){let size=Number($('capacity').value);let data=awa
 async function spiWriteData(data){await syncAddrMode(data.length);let chunk=64;for(let a=0;a<data.length;a+=chunk){if(cancelled)throw Error('Cancelled');let pageOff=a%256;let n=Math.min(chunk,256-pageOff,data.length-a);await spiWaitReady();await spiWriteEnable();await spiTransaction([addr4Byte?0x12:0x02,...addressBytes(a),...data.slice(a,a+n)]);progress((a+n)/data.length*100);setStatus('Writing '+(a+n)+' / '+data.length+' bytes')}await spiWaitReady()}
 async function runOp(label,fn){if(operationRunning)throw Error('Operasi lain sedang berjalan');operationRunning=true;cancelled=false;progress(0);setStatus(label+'...');log(label+' started');try{let result=await fn();progress(100);setStatus(label+' completed','ok');log(label+' complete');return result}catch(e){setStatus(label+' failed: '+e.message,'err');log(label+' ERROR: '+e.message);alert(label+' gagal: '+e.message);throw e}finally{operationRunning=false}}
 function ensureSpi(){if($('family').value!=='spi')throw Error('Backend hardware yang diintegrasikan saat ini untuk SPI Flash 25xx saja. I2C 24Cxx dan Microwire 93xx belum tersedia.');if(!usbDevice?.opened)throw Error('CH341A belum tersambung');if(!spiReady)throw Error('SPI belum diinisialisasi. Disconnect lalu Connect kembali.')}
-$('family').onchange=updateChip;$('chip').onchange=()=>{let n=Number($('chip').value);$('capacity').value=String(n);if(buf.length!==n)resizeBuf(n)};$('capacity').onchange=()=>{let n=Number($('capacity').value);if(buf.length!==n)resizeBuf(n);log('Capacity selected: '+n+' bytes')};
-$('connect').onclick=async()=>{if(!('usb' in navigator)){setStatus('WebUSB unsupported (Chrome/Edge HTTPS)','err');return}try{usbDevice=await navigator.usb.requestDevice({filters:[{vendorId:0x1A86,productId:0x5512}]});await usbDevice.open();if(usbDevice.configuration===null)await usbDevice.selectConfiguration(1);await usbDevice.claimInterface(0);usbInterface=0;addr4Byte=false;await spiInit();let id=await spiReadJedec();let hexId=[...id].map(b=>b.toString(16).padStart(2,'0').toUpperCase()).join(' ');$('usbStatus').textContent='CH341A connected (SPI mode)';$('usbStatus').className='status ok';setStatus('CH341A ready (JEDEC: '+hexId+')','ok');log('CH341A USB opened and SPI mode set | JEDEC: '+hexId)}catch(e){spiReady=false;setStatus('USB connect/init failed: '+e.message,'err');log('USB error '+e.message);if(usbDevice?.opened){try{await usbDevice.close()}catch{}}usbDevice=null}};
+
+$('family').onchange=updateChip;
+$('chip').onchange=()=>{let n=Number($('chip').value);$('capacity').value=String(n);if(buf.length!==n)resizeBuf(n)};
+$('capacity').onchange=()=>{let n=Number($('capacity').value);if(buf.length!==n)resizeBuf(n);log('Capacity selected: '+n+' bytes')};
+
+$('connect').onclick=async()=>{
+  if(!('usb' in navigator)){setStatus('WebUSB unsupported (Chrome/Edge HTTPS)','err');return}
+  try{
+    let dev=null;
+    try{
+      dev=await navigator.usb.requestDevice({filters:[{vendorId:0x1A86,productId:0x5512}]});
+    }catch(filterErr){
+      if(filterErr.name==='NotFoundError'){
+        log('VID:PID 1A86:5512 tidak dipilih/ditemukan, membuka daftar semua perangkat USB...');
+        dev=await navigator.usb.requestDevice({filters:[]});
+      }else{
+        throw filterErr;
+      }
+    }
+    usbDevice=dev;
+    await usbDevice.open();
+    if(usbDevice.configuration===null)await usbDevice.selectConfiguration(1);
+    resolveEndpoints(usbDevice);
+    await usbDevice.claimInterface(usbInterface);
+    addr4Byte=false;
+    await spiInit();
+    let id=await spiReadJedec();
+    let hexId=[...id].map(b=>b.toString(16).padStart(2,'0').toUpperCase()).join(' ');
+    const isEmptyJedec=id.length===3 && ((id[0]===0xFF && id[1]===0xFF && id[2]===0xFF) || (id[0]===0x00 && id[1]===0x00 && id[2]===0x00));
+    const vidHex=usbDevice.vendorId.toString(16).padStart(4,'0').toUpperCase();
+    const pidHex=usbDevice.productId.toString(16).padStart(4,'0').toUpperCase();
+    if(isEmptyJedec){
+      $('usbStatus').textContent=`USB connected (${vidHex}:${pidHex}) — JEDEC ${hexId}`;
+      $('usbStatus').className='status warn';
+      setStatus(`USB terhubung (${vidHex}:${pidHex}), tapi JEDEC ${hexId} (cek koneksi/pin chip SPI)`,'warn');
+      log(`USB opened (${vidHex}:${pidHex}) | JEDEC ${hexId} (no SPI chip response)`);
+    }else{
+      $('usbStatus').textContent=`CH341A connected (${vidHex}:${pidHex}) | JEDEC: ${hexId}`;
+      $('usbStatus').className='status ok';
+      setStatus('CH341A ready (JEDEC: '+hexId+')','ok');
+      log(`CH341A USB opened (${vidHex}:${pidHex}) | JEDEC: ${hexId}`);
+    }
+  }catch(e){
+    spiReady=false;
+    setStatus('USB connect/init failed: '+e.message,'err');
+    log('USB error '+e.message);
+    if(usbDevice?.opened){try{await usbDevice.close()}catch{}}
+    usbDevice=null;
+  }
+};
+
 $('disconnect').onclick=async()=>{try{spiReady=false;addr4Byte=false;if(usbDevice){if(usbDevice.opened){try{await usbDevice.releaseInterface(usbInterface)}catch{}await usbDevice.close()}usbDevice=null}}catch(e){log('Disconnect error '+e.message)}$('usbStatus').textContent='USB not connected';$('usbStatus').className='status';setStatus('Disconnected');log('USB disconnected')};
 $('read').onclick=()=>runOp('READ',async()=>{ensureSpi();let data=await spiReadRange(Number($('capacity').value));buf=data;renderHex();log('Chip read into buffer')}).catch(()=>{});
 $('backup').onclick=()=>runOp('BACKUP',async()=>{parseHex();download(buf,'chip_backup.bin');setStatus('BIN backup saved','ok')}).catch(()=>{});
